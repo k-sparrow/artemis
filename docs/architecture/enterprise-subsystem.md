@@ -44,7 +44,9 @@ block
 /data-sources` it derives a stable `owner_id = uuid5(ARTEMIS_NS, org_name)`, upserts a
 SHARED namespace on the storage service, deploys a Camel FileSource connector to Kafka
 Connect, and persists a `DataSource` record to PostgreSQL. Also exposes pause / resume /
-restart / delete lifecycle actions, each forwarded directly to the Kafka Connect REST API.
+restart / delete lifecycle actions, forwarded to the Kafka Connect REST API. The
+`DataSource` rows are the desired state of the connector fleet: a background reconcile
+loop recreates connectors that Kafka Connect lost, e.g. when the broker volume is wiped.
 
 **Enterprise Intake** — stateless HTTP adapter. Receives `IntakeRequest` events from the
 Aiven HTTP sink, resolves document bytes from the declared source type (filesystem path,
@@ -67,8 +69,9 @@ enterprise intake service.
 **Kafka Connect** — hosts all FileSource connector instances. Managed by the data sources
 service via the Kafka Connect REST API.
 
-**PostgreSQL** — stores `DataSource` rows (connector metadata: name, path, namespace,
-org, connector_name). Written by the data sources service; never by the intake service.
+**PostgreSQL** — stores `DataSource` rows (connector metadata: name, path, recursive,
+file extensions, namespace, org, connector_name, desired_state). Written by the data
+sources service; never by the intake service.
 
 ---
 
@@ -105,6 +108,7 @@ sequenceDiagram
     participant PG as PostgreSQL
 
     A->>DS: DELETE /data-sources/{id}
+    DS->>PG: desired_state = DELETING (commit)
     DS->>KC: DELETE /connectors/{connector_name}
     alt last connector for this namespace
         DS->>SS: DELETE /namespaces/{namespace_id}
@@ -117,8 +121,21 @@ sequenceDiagram
     DS-->>A: 204
 ```
 
-Pause / resume / restart forward directly to the Kafka Connect REST API and return the
-live connector status without touching PostgreSQL or the storage service.
+If the delete fails after the first commit, the row stays `DELETING` and a retried
+`DELETE` finishes the job; the reconcile loop never recreates a `DELETING` row.
+
+Pause / resume forward to the Kafka Connect REST API, then persist `desired_state`
+(`PAUSED` / `RUNNING`) so a recreated connector comes back in the same state. Restart only
+calls Kafka Connect. None of them touch the storage service.
+
+### Reconcile
+
+On startup and every `CONNECTOR_RECONCILE_INTERVAL_S` (60 s), the data sources service
+lists Kafka Connect's connectors, reads the active `DataSource` rows, and creates the
+missing connectors from the rows (a `PAUSED` row is created with `initial_state: PAUSED`).
+It only creates: it never updates or deletes a connector. A recreated connector rescans
+its tree, and intake dedup absorbs the rescan. See
+[Connector Reconciliation](../services/enterprise-data-sources.md#connector-reconciliation).
 
 ---
 

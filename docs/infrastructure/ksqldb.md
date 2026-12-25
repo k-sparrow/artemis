@@ -140,6 +140,20 @@ ksqldb_container.wait_for_logs("Server up and running")  # unreliable
 
 ---
 
+### Persistent Queries Survive Redeploys
+
+The broker keeps ksqlDB's command topic on a volume, so on restart ksqlDB replays it and
+resumes every persistent query from its committed offsets; `SET 'auto.offset.reset'`
+only applies to a query's first start. The init scripts' `CREATE OR REPLACE` then becomes
+an in-place upgrade of the running query, and ksqlDB accepts only some changes in place
+(e.g. adding a projected column or changing a filter). A release that changes a CSAS in an
+unsupported way (its source, `PARTITION BY`, key or formats) makes the init container fail
+on an existing stack until the old stream is dropped (`DROP STREAM ... DELETE TOPIC` or a
+new stream name). Before the broker had a volume every deploy started fresh, so this never
+came up.
+
+---
+
 ## Licensing
 
 ksqlDB is distributed under the **Confluent Community License** (not Apache 2.0). This

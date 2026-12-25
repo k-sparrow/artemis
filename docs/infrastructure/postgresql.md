@@ -112,7 +112,8 @@ from ingesting the same file twice.
 
 ### `data_source`
 
-Enterprise connector registry. Owned by the enterprise data sources service.
+Enterprise connector registry and the desired state of the connector fleet. Owned by the
+enterprise data sources service, whose reconcile loop recreates connectors from these rows.
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -123,7 +124,8 @@ Enterprise connector registry. Owned by the enterprise data sources service.
 | `namespace_id` | UUID | Logical reference; no FK to storage DB |
 | `namespace_name` | text | Nullable. UUID5 seed for the shared namespace |
 | `org_name` | text | Used to derive owner_id via uuid5(ARTEMIS_NS, org_name) |
-| `config` | JSON | Source-type-specific connector params |
+| `config` | JSON | Connector params: `path`, `recursive`, `file_extensions` |
+| `desired_state` | text | `RUNNING`, `PAUSED` or `DELETING`. Default `RUNNING` |
 | `created_at` | timestamptz | |
 | `updated_at` | timestamptz | |
 | `deleted_at` | timestamptz | Soft-delete |
@@ -169,6 +171,7 @@ Current migrations:
 - `0008` — Drop `apollo_celery_taskmeta` and its CDC infrastructure
 - `0009` — Add `intake_dedup_ledger`
 - `0010` — Drop `ingestion_tasks`; index `ingestion_status.namespace_id`
+- `0011` — Add `data_source.desired_state`
 
 ---
 
