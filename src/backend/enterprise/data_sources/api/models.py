@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from enum import StrEnum
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, mapped_column
@@ -15,11 +16,29 @@ from src.lib.backend.db.base import Base
 ARTEMIS_NS = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 
 
+class DesiredState(StrEnum):
+    """What the operator asked the connector to be; Kafka Connect holds the actual state.
+
+    The reconcile loop recreates missing connectors in this state. DELETING is
+    committed before a delete touches Kafka Connect, so a delete that fails
+    halfway is never resurrected.
+    """
+
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    DELETING = "DELETING"
+
+
 class DataSource(Base):
     """Persisted record of a registered data source connector.
 
     One row per Kafka Connect connector. The connector_name is the authoritative
     handle used for all Kafka Connect API calls.
+
+    The row is the source of truth for the connector: config holds every
+    parameter needed to re-render it from the template, and desired_state its
+    target state. Kafka Connect's own copy lives on the broker and does not
+    survive a stack redeploy (see sources/reconcile.py).
 
     namespace_id is a logical reference only — no FK to the storage service DB.
     """
@@ -66,6 +85,13 @@ class DataSource(Base):
         sa.JSON,
         nullable=False,
         comment="Source-type-specific connector params (path, repo, etc.)",
+    )
+    desired_state: Mapped[str] = mapped_column(
+        sa.Text,
+        nullable=False,
+        default=DesiredState.RUNNING.value,
+        server_default=DesiredState.RUNNING.value,
+        comment="'RUNNING' | 'PAUSED' | 'DELETING'; see DesiredState",
     )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True),

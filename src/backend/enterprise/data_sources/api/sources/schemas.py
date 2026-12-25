@@ -83,6 +83,13 @@ class DataSourceResponse(BaseModel):
     org_name: str
     owner_id: uuid.UUID
     config: dict[str, Any]
+    desired_state: str = Field(
+        description=(
+            "State the operator asked for: RUNNING, PAUSED, or DELETING while "
+            "a delete is in progress or failed partway. kafka_status is the "
+            "live state."
+        ),
+    )
     created_at: datetime
     updated_at: datetime
     kafka_status: KafkaConnectStatus | None = None

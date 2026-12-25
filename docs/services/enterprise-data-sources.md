@@ -17,8 +17,8 @@ service deploys and manages the corresponding Kafka Connect connectors.
 | `POST` | `/data-sources` | Create data source + deploy Kafka connector | `201 DataSourceResponse` |
 | `GET` | `/data-sources` | List all data sources with live connector status | `200 [DataSourceResponse]` |
 | `GET` | `/data-sources/{id}` | Get single data source | `200 DataSourceResponse` |
-| `POST` | `/data-sources/{id}/pause` | Pause Kafka connector | `200` |
-| `POST` | `/data-sources/{id}/resume` | Resume Kafka connector | `200` |
+| `POST` | `/data-sources/{id}/pause` | Pause Kafka connector, persist `desired_state=PAUSED` | `200` |
+| `POST` | `/data-sources/{id}/resume` | Resume Kafka connector, persist `desired_state=RUNNING` | `200` |
 | `POST` | `/data-sources/{id}/restart` | Restart Kafka connector | `200` |
 | `DELETE` | `/data-sources/{id}` | Delete connector + soft-delete row + dispatch group delete | `204` |
 
@@ -31,9 +31,11 @@ service deploys and manages the corresponding Kafka Connect connectors.
 1. Validate request body (source type, namespace reference, config params)
 2. Derive `owner_id = uuid5(ARTEMIS_NS, org_name)` (not persisted — re-derived at call time)
 3. Derive `connector_name` (unique; used as FK to Kafka Connect)
-4. Render connector config from template for the given `source_type`
-5. `PUT http://kafka-connect:8083/connectors/{connector_name}/config` (upsert; idempotent)
-6. Persist `data_source` row to PostgreSQL
+4. Build the `data_source` row and render the connector config from it
+   (`render_connector`, the same function the reconcile loop uses)
+5. `POST http://kafka-connect:8083/connectors`
+6. Persist the row to PostgreSQL. The connector is created first, so the reconcile loop
+   never sees a row without its connector.
 7. Return `DataSourceResponse` with current connector status
 
 ---
@@ -42,14 +44,51 @@ service deploys and manages the corresponding Kafka Connect connectors.
 
 `DELETE /data-sources/{id}`:
 
-1. `DELETE http://kafka-connect:8083/connectors/{connector_name}` (stops the connector)
-2. Set `data_source.deleted_at = now()` (soft-delete)
-3. Enumerate `ingested_objects` for `group_id = data_source.id` via storage service
-4. For each object: dispatch `tasks.ingest(upload_action=DELETE)` via Celery (triggered
-   through the storage service's batch delete endpoint)
+1. Commit `desired_state = DELETING`
+2. `DELETE http://kafka-connect:8083/connectors/{connector_name}` (stops the connector)
+3. Tombstone the connector's objects on the storage service: a group delete
+   (`group_id = data_source.id`) when other data sources share the namespace, otherwise a
+   namespace hard delete
+4. Set `data_source.deleted_at = now()` (soft-delete)
 
-Step 4 triggers the same Kafka → RabbitMQ → Celery pipeline as a normal delete, so all
+Step 3 triggers the same Kafka → RabbitMQ → Celery pipeline as a normal delete, so all
 Qdrant vectors and `ingested_objects` rows are cleaned up asynchronously.
+
+If a step after 1 fails, the row stays `DELETING`: it is still returned by `GET`, pause and
+resume answer `404`, the reconcile loop leaves it alone, and a retried `DELETE` finishes the
+job.
+
+---
+
+## Connector Reconciliation
+
+Kafka Connect keeps connector configs in the `_connect-configs` topic. The broker keeps that
+on its `broker-data` volume, so a normal redeploy loses nothing; Kafka Connect restores the
+connectors, paused ones included, and the loop finds nothing to do. A wiped or lost broker
+volume, or a fresh broker in a new environment, loses every data source connector. (System
+connectors come back because `artemis-kafka-connect-init` upserts them on every start.) The
+`data_source` table is the source of truth, and a background loop started in the lifespan
+(`sources/reconcile.py`) puts lost connectors back:
+
+- Every `CONNECTOR_RECONCILE_INTERVAL_S` (60 s by default, first pass at startup), it lists
+  the connectors, then reads the active rows, and creates the missing ones, re-rendered from
+  the template. Same connector name and `group_id`, so intake dedup recognises every file
+  of the rescan.
+- A connector comes back in its `desired_state`: a `PAUSED` row is created with
+  `initial_state: PAUSED`, so it never scans. `DELETING` rows are skipped.
+- It only creates. It never updates an existing connector (a config change restarts the
+  task, which rescans the whole tree) and never deletes one; `artemis-<uuid>` connectors
+  without an active row are logged as orphans.
+- A `409` on create (already exists, or a rebalance) is left for the next pass, and an
+  unreachable Kafka Connect is logged and retried, so the loop never blocks startup.
+- Rows from before migration `0003` with a `NULL` `namespace_name` cannot be rendered and are
+  logged as errors.
+
+A recreated connector rescans its whole tree, since Camel's seen-files cache is in memory.
+So does a restored one: every Kafka Connect restart rescans each tree.
+The intake dedup ledger absorbs the rescan. In compose, the service starts after
+`artemis-kafka-connect-init` has finished, and the intake HTTP sink starts at `earliest`, so
+files produced by the rescan are not skipped before the sink's consumer is positioned.
 
 ---
 
@@ -58,34 +97,40 @@ Qdrant vectors and `ingested_objects` rows are cleaned up asynchronously.
 Source connector configurations are defined in
 `src/backend/enterprise/data_sources/api/sources/templates.py`.
 
-### Filesystem (Camel FileWatch)
+### Filesystem (Camel FileSource)
 
-Watches a directory with inotify. Parameters:
+Polls a read-only mounted directory (`noop=true`: files are never moved or deleted).
+Parameters, all stored in `data_source.config`:
 
 | Param | Description |
 |-------|-------------|
-| `watch_path` | Absolute path to the directory (must be mounted into the connector container) |
-| `recursive` | Whether to recurse into subdirectories |
+| `path` | Absolute path to the directory (must be mounted into the connector container) |
+| `recursive` | Whether to recurse into subdirectories (default `true`) |
+| `file_extensions` | Extensions to ingest, rendered as `includeExt`; empty means no filter |
 
 Generated connector config excerpt:
 ```json
 {
-  "connector.class": "org.apache.camel.kafkaconnector.filewatch.CamelFilewatchSourceConnector",
-  "camel.source.path.path": "<watch_path>",
+  "connector.class": "org.apache.camel.kafkaconnector.file.CamelFileSourceConnector",
+  "camel.source.path.directoryName": "<path>",
   "camel.source.endpoint.recursive": "true",
-  "transforms": "setNamespace,setGroupId,setOwner,setTask",
-  "transforms.setNamespace.type": "org.apache.kafka.connect.transforms.InsertHeader$Value",
-  "transforms.setNamespace.header": "artemis.namespace_id",
-  "transforms.setNamespace.value.literal": "<namespace_id>",
-  "transforms.setGroupId.header": "artemis.group_id",
-  "transforms.setGroupId.value.literal": "<connector_id>",
-  "transforms.setOwner.header": "artemis.owner_id",
-  "transforms.setOwner.value.literal": "<owner_id>"
+  "camel.source.endpoint.noop": "true",
+  "camel.source.endpoint.includeExt": "pdf,docx,...",
+  "camel.source.endpoint.idempotentRepository": "#class:...MemoryIdempotentRepository#memoryIdempotentRepository(50000)",
+  "topics": "artemis.datasource.filesystem",
+  "transforms.InjectNamespaceIdHeader.header": "artemis.namespace_id",
+  "transforms.InjectNamespaceIdHeader.value.literal": "<namespace_id>",
+  "transforms.InjectGroupIdHeader.header": "artemis.group_id",
+  "transforms.InjectGroupIdHeader.value.literal": "<data_source.id>",
+  "transforms.InjectOwnerIdHeader.header": "artemis.owner_id",
+  "transforms.InjectOwnerIdHeader.value.literal": "<owner_id>"
 }
 ```
 
-The SMTs inject `artemis.namespace_id`, `artemis.group_id`, and `artemis.owner_id` as Kafka
-headers at connector creation time — these are baked in for the lifetime of the connector.
+The SMTs inject `artemis.namespace`, `artemis.namespace_id`, `artemis.org_name`,
+`artemis.group_id` and `artemis.owner_id` as Kafka headers at connector creation time;
+these are baked in for the lifetime of the connector. The seen-files cache is in memory, so
+a recreated or restarted connector rescans its whole tree.
 
 ---
 
@@ -102,7 +147,8 @@ headers at connector creation time — these are baked in for the lifetime of th
 | `namespace_id` | Logical reference (no FK to storage DB) |
 | `namespace_name` | UUID5 seed for SHARED namespace derivation |
 | `org_name` | Source of `owner_id` derivation |
-| `config` | JSON: source-type-specific params (watch_path, recursive, etc.) |
+| `config` | JSON: `path`, `recursive`, `file_extensions`: everything needed to re-render the connector |
+| `desired_state` | `RUNNING`, `PAUSED` or `DELETING`; what the reconcile loop recreates |
 | `created_at` | |
 | `updated_at` | |
 | `deleted_at` | Soft-delete |
@@ -124,5 +170,6 @@ persisted — it is fetched live on every list request.
 | `SQL_DB_URL` | `postgresql+asyncpg://...` | Full DSN string |
 | `KAFKA_CONNECT_URL` | `http://localhost:8083` | |
 | `STORAGE_SERVICE_URL` | `http://localhost:7000` | Used for group delete enumeration |
+| `CONNECTOR_RECONCILE_INTERVAL_S` | `60` | Seconds between reconcile passes; `0` disables the loop |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | |
 | `OTEL_SERVICE_NAME` | `backend-enterprise-data-sources` | |

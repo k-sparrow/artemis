@@ -68,8 +68,20 @@ class TestCreateDataSource:
         assert body["org_name"] == "acme-corp"
         assert body["config"] == {
             "path": "/data/acme",
+            "recursive": True,
             "file_extensions": list(DEFAULT_FILE_EXTENSIONS),
         }
+        assert body["desired_state"] == "RUNNING"
+
+    def test_recursive_persisted_and_rendered(
+        self, client: TestClient, mock_kafka_connect: MagicMock
+    ) -> None:
+        payload = {**_CREATE_PAYLOAD, "recursive": False}
+        body = client.post("/data-sources", json=payload).json()
+        assert body["config"]["recursive"] is False
+        config = mock_kafka_connect.create_connector.call_args[0][0]
+        assert config["config"]["camel.source.endpoint.recursive"] == "false"
+        assert config["initial_state"] == "RUNNING"
 
     def test_kafka_status_included(self, client: TestClient) -> None:
         body = client.post("/data-sources", json=_CREATE_PAYLOAD).json()
@@ -299,6 +311,52 @@ class TestDeleteDataSource:
         resp = client.delete(f"/data-sources/{uuid.uuid4()}")
         assert resp.status_code == status.HTTP_404_NOT_FOUND
 
+    def test_failed_delete_leaves_row_deleting(
+        self, client: TestClient, mock_storage_client: MagicMock
+    ) -> None:
+        created = client.post("/data-sources", json=_CREATE_PAYLOAD).json()
+        mock_storage_client.delete = AsyncMock(
+            return_value=MagicMock(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, text="boom"
+            )
+        )
+        resp = client.delete(f"/data-sources/{created['id']}")
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        body = client.get(f"/data-sources/{created['id']}").json()
+        assert body["desired_state"] == "DELETING"
+
+    def test_deleting_row_cannot_be_paused_or_resumed(
+        self, client: TestClient, mock_storage_client: MagicMock
+    ) -> None:
+        created = client.post("/data-sources", json=_CREATE_PAYLOAD).json()
+        mock_storage_client.delete = AsyncMock(
+            return_value=MagicMock(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, text="boom"
+            )
+        )
+        client.delete(f"/data-sources/{created['id']}")
+        for action in ("pause", "resume"):
+            resp = client.post(f"/data-sources/{created['id']}/{action}")
+            assert resp.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_retried_delete_completes(
+        self, client: TestClient, mock_storage_client: MagicMock
+    ) -> None:
+        created = client.post("/data-sources", json=_CREATE_PAYLOAD).json()
+        ok = mock_storage_client.delete.return_value
+        mock_storage_client.delete = AsyncMock(
+            side_effect=[
+                MagicMock(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, text="boom"
+                ),
+                ok,
+            ]
+        )
+        client.delete(f"/data-sources/{created['id']}")
+        resp = client.delete(f"/data-sources/{created['id']}")
+        assert resp.status_code == status.HTTP_204_NO_CONTENT
+        assert client.get("/data-sources").json() == []
+
 
 class TestPauseResumeRestart:
     def test_pause_returns_200(
@@ -330,6 +388,13 @@ class TestPauseResumeRestart:
         mock_kafka_connect.restart_connector.assert_called_once_with(
             created["connector_name"], include_tasks=True
         )
+
+    def test_pause_and_resume_persist_desired_state(self, client: TestClient) -> None:
+        created = client.post("/data-sources", json=_CREATE_PAYLOAD).json()
+        paused = client.post(f"/data-sources/{created['id']}/pause").json()
+        assert paused["desired_state"] == "PAUSED"
+        resumed = client.post(f"/data-sources/{created['id']}/resume").json()
+        assert resumed["desired_state"] == "RUNNING"
 
     def test_pause_unknown_id_returns_404(self, client: TestClient) -> None:
         resp = client.post(f"/data-sources/{uuid.uuid4()}/pause")

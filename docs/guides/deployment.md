@@ -94,6 +94,7 @@ docker compose -f deployment/docker/docker-compose.dev.yaml \
 10. Kafka Connect              ←  waits for broker + schemaregistry + postgres
 11. artemis-kafka-connect-init ←  waits for kafka-connect + storage
 12. Enterprise Intake, Data Sources  ←  wait for storage
+    (Data Sources also waits for artemis-kafka-connect-init: service_completed_successfully)
 13. APISIX, etcd              ←  gateway profile
 14. artemis-apisix-init       ←  waits for apisix
 ```
@@ -169,10 +170,18 @@ HTTPX_TIMEOUT              86400             # seconds; aligned to RabbitMQ cons
 
 ### Enterprise Data Sources (port 9500)
 ```
-SQL_DB_URL             postgresql+asyncpg://...
-KAFKA_CONNECT_URL      http://kafka-connect:8083
-STORAGE_SERVICE_URL    http://backend-storage:7000
+SQL_DB_URL                      postgresql+asyncpg://...
+KAFKA_CONNECT_URL               http://kafka-connect:8083
+STORAGE_SERVICE_URL             http://backend-storage:7000
+CONNECTOR_RECONCILE_INTERVAL_S  60     # seconds between reconcile passes; 0 disables
 ```
+
+### Kafka broker
+```
+KAFKA_LOG_RETENTION_HOURS  168          # delete-policy topics: max age
+KAFKA_LOG_RETENTION_BYTES  1073741824   # delete-policy topics: max size per partition
+```
+See [Kafka retention](../infrastructure/kafka.md#retention).
 
 ### Enterprise Intake (port 9000)
 ```
@@ -203,6 +212,10 @@ STUB_OWNER_ID          <uuid>  # temporary until gateway auth is wired
 
 4. **Kafka Connect connectors** — `artemis-kafka-connect-init` registers the Debezium source
    and JDBC sink connectors after Kafka Connect is healthy. Requires the `enterprise` profile.
+   The broker's `broker-data` volume keeps every connector across redeploys. If it is wiped,
+   the init sidecar recreates the system connectors and the data sources service recreates
+   data source connectors from its `data_source` rows within one reconcile interval (60 s by
+   default).
 
 5. **APISIX routes** — `artemis-apisix-init` registers routes via the Admin API. Requires
    the `gateway` profile.

@@ -153,11 +153,32 @@ services:
       KAFKA_LISTENERS: INTERNAL://broker:9092,CONTROLLER://broker:29093,EXTERNAL://0.0.0.0:19092
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      # /var/lib/kafka/data ships owned by appuser in the image, so a fresh
+      # named volume mounted there is writable; /tmp/kraft-combined-logs does
+      # not exist in the image. CLUSTER_ID must stay fixed: the volume is
+      # formatted once with it.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      # Retention for delete-policy topics: whichever of age or size per
+      # partition is hit first. Compacted topics (_connect-*, _schemas,
+      # __consumer_offsets) are bounded by key count instead. Retention only
+      # removes closed segments, so segments are kept small and rolled daily:
+      # a partition peaks at retention.bytes + one segment, and data lives at
+      # most retention.hours + one day.
+      KAFKA_LOG_RETENTION_HOURS: ${KAFKA_LOG_RETENTION_HOURS:-168}
+      KAFKA_LOG_RETENTION_BYTES: ${KAFKA_LOG_RETENTION_BYTES:-1073741824}
+      KAFKA_LOG_SEGMENT_BYTES: 134217728
+      KAFKA_LOG_ROLL_HOURS: 24
       KAFKA_JMX_PORT: 9997
       KAFKA_JMX_OPTS: -Dcom.sun.management.jmxremote -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false -Djava.rmi.server.hostname=kafka0 -Dcom.sun.management.jmxremote.rmi.port=9997
       KAFKA_CREATE_TOPICS: "_connect-configs,_connect-offsets,_connect-status"
+    # >>> deploy-only
+    # Persists topics across redeploys, including Kafka Connect's connector
+    # configs and every consumer group's offsets. Not in test mode: e2e runs
+    # as the same compose project as dev and must start from an empty broker.
+    volumes:
+      - broker-data:/var/lib/kafka/data
+    # <<< deploy-only
     healthcheck:
       # EXTERNAL listener is the only one bound to 0.0.0.0 (port 19092 inside the container)
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
@@ -391,6 +412,12 @@ services:
         condition: service_completed_successfully
       kafka-connect:
         condition: service_healthy
+      # The reconcile loop recreates data source connectors lost with a wiped
+      # broker volume. Starting after the sidecar keeps their creates from
+      # racing its system connector upserts into rebalance 409s, and puts the
+      # intake sink in place before the recreated connectors rescan.
+      artemis-kafka-connect-init:
+        condition: service_completed_successfully
       backend-storage:
         condition: service_healthy
     healthcheck:
@@ -983,6 +1010,7 @@ volumes:
   tei-models:
   colbert-models:
   redis-data:
+  broker-data:
 configs:
   rabbitmq-conf:
     content: |

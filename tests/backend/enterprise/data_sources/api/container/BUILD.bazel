@@ -14,6 +14,7 @@ py_library(
     srcs = ["conftest.py"],
     visibility = ["//visibility:public"],
     deps = [
+        "//tests/lib:polling",
         "//tests/lib/testcontainers:migrations",
         "//tests/lib/testcontainers/kafka:pkg",
         requirement("asyncpg"),
@@ -46,5 +47,23 @@ py_test(
         requirement("kafka-python-ng"),
         requirement("pytest"),
         requirement("wiremock"),
+    ],
+)
+
+py_test(
+    name = "test_reconcile",
+    srcs = ["test_reconcile.py"],
+    data = ["//src/backend/alembic:tarball.dev"],
+    tags = [
+        "container",
+        "integration",
+        "local",  # disable Bazel sandbox so Docker volume mounts see the real host filesystem
+    ],
+    deps = [
+        ":conftest",
+        "//tests/lib:polling",
+        requirement("fastapi"),
+        requirement("httpx"),
+        requirement("pytest"),
     ],
 )

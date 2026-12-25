@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import shutil
 import tempfile
-import time
 from pathlib import Path
 from typing import Iterator
 
@@ -43,6 +42,7 @@ from testcontainers.core.network import Network
 from testcontainers.postgres import PostgresContainer
 from wiremock.testing.testcontainer import WireMockContainer
 
+from tests.lib.polling import poll_until, wait_for_http
 from tests.lib.testcontainers.kafka import KafkaConnectContainer
 from tests.lib.testcontainers.kafka.kafka import KafkaContainer
 
@@ -50,24 +50,6 @@ _FILESYSTEM_TOPIC = "artemis.datasource.filesystem"
 _KC_IMAGE = "artemis/cp-kafka-connect:latest"
 _DS_IMAGE = "artemis/backend-data-sources:dev"
 _DS_PORT = 9500
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _wait_for_http(base_url: str, path: str, timeout: int = 90) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{base_url}{path}", timeout=3.0)
-            if resp.status_code == status.HTTP_200_OK:
-                return
-        except httpx.RequestError:
-            pass
-        time.sleep(2)
-    raise TimeoutError(f"{base_url}{path} did not become ready within {timeout}s")
 
 
 # ---------------------------------------------------------------------------
@@ -237,11 +219,14 @@ def data_sources_container(
         )
         .with_env(
             "KAFKA_CONNECT_URL",
-            # KafkaConnect is function-scoped so we can't wire it here;
-            # individual tests override this via the data_sources REST API.
-            # The service only calls KafkaConnect on POST/DELETE — not at startup.
+            # KafkaConnect is function-scoped, so it is not up yet when this
+            # session-scoped service starts. Requests and the reconcile loop
+            # resolve the alias per call, so each test's Connect is picked up.
             "http://kafka-connect:8083",
         )
+        # Fast reconcile passes so test_reconcile.py sees a lost connector
+        # come back within its timeout budget.
+        .with_env("CONNECTOR_RECONCILE_INTERVAL_S", "2")
         .with_env("STORAGE_SERVICE_URL", wiremock_internal_url)
         .with_env("DEBUG", "true")
         # Production default is 10 minutes (see templates.py); tests need
@@ -253,7 +238,7 @@ def data_sources_container(
     host = container.get_container_host_ip()
     port = container.get_exposed_port(_DS_PORT)
     try:
-        _wait_for_http(f"http://{host}:{port}", "/health/liveness")
+        wait_for_http(f"http://{host}:{port}/health/liveness", timeout=90)
     except TimeoutError:
         stdout, stderr = container.get_logs()
         print("\n=== data-sources stdout ===\n", stdout.decode(errors="replace"))
@@ -418,14 +403,19 @@ def wait_for_connector_state(
     timeout: int = 60,
 ) -> dict:
     """Poll GET /data-sources/{id} until kafka_status.state == target_state."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+
+    def _in_state() -> dict | None:
         resp = client.get(f"/data-sources/{source_id}")
         assert resp.status_code == status.HTTP_200_OK
         body = resp.json()
-        if body.get("kafka_status") and body["kafka_status"]["state"] == target_state:
+        status_block = body.get("kafka_status")
+        if status_block and status_block["state"] == target_state:
             return body
-        time.sleep(2)
-    raise TimeoutError(
-        f"Connector {source_id} did not reach {target_state} within {timeout}s"
-    )
+        return None
+
+    try:
+        return poll_until(_in_state, timeout=timeout)
+    except TimeoutError:
+        raise TimeoutError(
+            f"Connector {source_id} did not reach {target_state} within {timeout}s"
+        ) from None

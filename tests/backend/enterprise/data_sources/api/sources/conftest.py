@@ -14,6 +14,9 @@ import uuid
 os.environ.setdefault("SQL_DB_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("STORAGE_SERVICE_URL", "http://localhost:7000")
 os.environ.setdefault("KAFKA_CONNECT_URL", "http://localhost:8083")
+# The lifespan's reconcile loop would talk to the mocked Kafka Connect in the
+# background; test_reconcile.py drives it directly instead.
+os.environ.setdefault("CONNECTOR_RECONCILE_INTERVAL_S", "0")
 
 from typing import Iterator  # noqa: E402
 from unittest.mock import AsyncMock, MagicMock  # noqa: E402

@@ -145,8 +145,10 @@ def kafka_connect_connectors_pkg(name, connectors, package_dir):
         name = "{name}-archive-structure-test".format(name = name),
         archive = ":{name}".format(name = name),
         type = "tar",
+        # tar entries are relative ("config/x.json"); they land at /config/
+        # in the image because layers extract at the filesystem root.
         expected = [
-            "/{package_dir}/{connector}.json".format(
+            "{package_dir}/{connector}.json".format(
                 package_dir = package_dir,
                 # connector is actually a target name, not the json file name
                 connector = connector.split(":")[-1],
@@ -171,12 +173,37 @@ if [ $curl_status -eq 200 ] ; then
 fi
 sleep 5
 done
+
+# Upsert with PUT /connectors/<name>/config rather than POST /connectors: the
+# broker keeps _connect-configs on a volume, so on a redeploy the connectors
+# already exist, a POST answers 409 and a changed config would never be
+# applied. PUT creates or updates. The connector JSON files come from
+# json.encode, which sorts keys, so each is exactly
+# {"config":{...},"name":"<name>"} on one line; the base image has no jq.
+put_connector() {
+    file="$1"
+    name=$(sed -E 's/.*,"name":"([^"]+)"}$/\\1/' "$file")
+    body=$(sed -E 's/^\\{"config":(.*),"name":"[^"]+"}$/\\1/' "$file")
+    if [ -z "$name" ] || [ "$body" = "$(cat "$file")" ]; then
+        echo "Cannot parse connector file $file"
+        exit 1
+    fi
+    echo "Upserting connector $name"
+    # --retry-all-errors also covers the 409 Kafka Connect answers while a
+    # worker rebalance is in progress.
+    curl -sS -f --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null \\
+        -w "  HTTP %{http_code}\\n" \\
+        -X PUT -H "Content-Type:application/json" \\
+        --data-binary "$body" \\
+        "${KAFKA_CONNECT_CLUSTER_URI}/connectors/${name}/config" \\
+        || { echo "Failed to upsert connector $name"; exit 1; }
+}
+
 echo -e Creating connectors...
 """
 
 _KAFKA_CONNECT_INIT_SCRIPT_CONNECTOR_INSTANCE_TPL = """
-curl -s -X POST -H "Content-Type:application/json" ${{KAFKA_CONNECT_CLUSTER_URI}}/connectors \\
-    -d @/{config_dir}/{connector_json_file}.json
+put_connector /{config_dir}/{connector_json_file}.json
 """
 
 def kafka_connect_init_script_file(name, connectors, connector_config_dir, out = None):

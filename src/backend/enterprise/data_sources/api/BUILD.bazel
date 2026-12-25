@@ -60,7 +60,9 @@ py_library(
     srcs = ["utils.py"],
     deps = [
         ":config",
+        ":dependencies",
         ":models",
+        "//src/backend/enterprise/data_sources/api/sources:reconcile",
         "//src/lib/backend/logging:pkg",
         requirement("fastapi"),
         requirement("sqlalchemy"),

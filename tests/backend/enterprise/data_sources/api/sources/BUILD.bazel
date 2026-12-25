@@ -47,3 +47,20 @@ py_test(
         requirement("aiosqlite"),
     ],
 )
+
+py_test(
+    name = "test_reconcile",
+    srcs = ["test_reconcile.py"],
+    deps = [
+        ":conftest",
+        "//src/backend/enterprise/data_sources/api:models",
+        "//src/backend/enterprise/data_sources/api/sources:reconcile",
+        "//src/backend/enterprise/data_sources/api/sources:service",
+        requirement("aiosqlite"),
+        requirement("fastapi"),
+        requirement("pytest"),
+        requirement("pytest-asyncio"),
+        requirement("requests"),
+        requirement("sqlalchemy"),
+    ],
+)
