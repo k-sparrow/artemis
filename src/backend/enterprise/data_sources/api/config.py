@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     # production default: see docker-compose.tmpl.yaml's dev-only override.
     FILESOURCE_IDEMPOTENT_CACHE_SIZE: int = 50_000
     FILESOURCE_POLL_DELAY_MS: int = 600_000
+    # Seconds between passes of the loop that recreates data source connectors
+    # Kafka Connect has lost (see sources/reconcile.py). 0 disables it.
+    CONNECTOR_RECONCILE_INTERVAL_S: float = 60.0
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

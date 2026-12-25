@@ -261,8 +261,8 @@ def compose(
         # MCP server is stateless — just wait for its liveness probe.
         host_mcp, port_mcp = dc.get_service_host_and_port("backend-mcp", 11000)
         wait_for_http(f"http://{host_mcp}:{port_mcp}/health/liveness")
-        # Both system connectors must be RUNNING before any file is dropped.
-        # auto.offset.reset=latest means messages produced before the connector
+        # Both system connectors must be RUNNING before any file is dropped:
+        # the RabbitMQ sink starts at latest, so messages produced before it
         # is up would be lost.
         wait_for_kc_connector(kc_url, "AivenHttpSinkConnector__FilesystemIntake")
         wait_for_kc_connector(

@@ -6,10 +6,15 @@ Flow for connector creation
 2. Allocate record_id = uuid4(); connector_name = artemis-{record_id}.
    display_name defaults to connector-{record_id} if omitted.
 3. Upsert SHARED namespace on storage service (handles 409 idempotently).
-4. Render Kafka Connect config from template.
+4. Build the DataSource row and render the Kafka Connect config from it, the
+   same way the reconcile loop re-renders a lost connector.
 5. Deploy connector to Kafka Connect (sync call via asyncio.to_thread).
 6. Persist DataSource row to Postgres.
 7. Return response enriched with live connector status.
+
+Pause, resume and delete persist the operator's intent in
+``DataSource.desired_state`` so the reconcile loop (reconcile.py) can recreate
+a connector lost with the broker in the state it was left in.
 
 KafkaConnect client
 -------------------
@@ -33,7 +38,11 @@ from requests.exceptions import HTTPError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.backend.enterprise.data_sources.api.config import settings
-from src.backend.enterprise.data_sources.api.models import ARTEMIS_NS, DataSource
+from src.backend.enterprise.data_sources.api.models import (
+    ARTEMIS_NS,
+    DataSource,
+    DesiredState,
+)
 from src.backend.enterprise.data_sources.api.sources.exceptions import (
     DataSourceNotFoundError,
     InvalidFileExtensionsError,
@@ -65,6 +74,38 @@ def _make_kafka_client():
 
 def _connector_name(record_id: uuid.UUID) -> str:
     return f"artemis-{record_id}"
+
+
+def render_connector(row: DataSource) -> dict[str, Any]:
+    """Render the Kafka Connect create payload for a data source row.
+
+    The row must carry everything the template needs, so a connector lost with
+    the broker comes back identical: same name, same group_id header, same
+    watch settings. Pool-wide settings (cache size, poll delay) come from the
+    current config, so a recreated connector picks up their current values.
+
+    A row without ``file_extensions`` predates the extension filter, and its
+    connector ran without one, so none is rendered.
+    """
+    config_dict = render_filesystem_connector(
+        connector_name=row.connector_name,
+        connector_id=str(row.id),
+        watch_path=row.config["path"],
+        namespace=row.namespace_name,
+        namespace_id=str(row.namespace_id),
+        org_name=row.org_name,
+        owner_id=str(uuid.uuid5(ARTEMIS_NS, row.org_name)),
+        recursive=row.config.get("recursive", True),
+        file_extensions=row.config.get("file_extensions") or (),
+        idempotent_cache_size=settings.FILESOURCE_IDEMPOTENT_CACHE_SIZE,
+        poll_delay_ms=settings.FILESOURCE_POLL_DELAY_MS,
+    )
+    config_dict["initial_state"] = (
+        DesiredState.PAUSED.value
+        if row.desired_state == DesiredState.PAUSED
+        else DesiredState.RUNNING.value
+    )
+    return config_dict
 
 
 def _validate_file_extensions(file_extensions: list[str]) -> None:
@@ -166,13 +207,25 @@ async def _delete_group(
         raise StorageServiceError(resp.status_code, resp.text)
 
 
-async def _fetch_row(session: AsyncSession, source_id: uuid.UUID) -> DataSource:
-    result = await session.execute(
-        sa.select(DataSource).where(
-            DataSource.id == source_id,
-            DataSource.deleted_at.is_(None),
-        )
+async def _fetch_row(
+    session: AsyncSession,
+    source_id: uuid.UUID,
+    *,
+    allow_deleting: bool = False,
+) -> DataSource:
+    """Fetch an active row.
+
+    A row whose delete failed halfway stays DELETING until the delete is
+    retried. Only get and delete see it: pausing or resuming it would take it
+    out of DELETING and let the reconcile loop resurrect its connector.
+    """
+    query = sa.select(DataSource).where(
+        DataSource.id == source_id,
+        DataSource.deleted_at.is_(None),
     )
+    if not allow_deleting:
+        query = query.where(DataSource.desired_state != DesiredState.DELETING.value)
+    result = await session.execute(query)
     row = result.scalar_one_or_none()
     if row is None:
         raise DataSourceNotFoundError(str(source_id))
@@ -192,6 +245,7 @@ def _to_response(
         org_name=row.org_name,
         owner_id=uuid.uuid5(ARTEMIS_NS, row.org_name),
         config=row.config,
+        desired_state=row.desired_state,
         created_at=row.created_at,
         updated_at=row.updated_at,
         kafka_status=kafka_status,
@@ -224,26 +278,6 @@ async def create_data_source(
 
     namespace_id = await _upsert_namespace(http, namespace, owner_id)
 
-    config_dict = render_filesystem_connector(
-        connector_name=connector_name,
-        connector_id=str(record_id),
-        watch_path=path,
-        namespace=namespace,
-        namespace_id=str(namespace_id),
-        org_name=org_name,
-        owner_id=str(owner_id),
-        recursive=recursive,
-        file_extensions=file_extensions,
-        idempotent_cache_size=settings.FILESOURCE_IDEMPOTENT_CACHE_SIZE,
-        poll_delay_ms=settings.FILESOURCE_POLL_DELAY_MS,
-    )
-
-    kc = _make_kafka_client()
-    try:
-        await asyncio.to_thread(kc.create_connector, config_dict)
-    except HTTPError as exc:
-        raise KafkaConnectError(str(exc)) from exc
-
     row = DataSource(
         id=record_id,
         name=display_name,
@@ -252,8 +286,22 @@ async def create_data_source(
         namespace_id=namespace_id,
         namespace_name=namespace,
         org_name=org_name,
-        config={"path": path, "file_extensions": file_extensions},
+        config={
+            "path": path,
+            "recursive": recursive,
+            "file_extensions": file_extensions,
+        },
+        desired_state=DesiredState.RUNNING.value,
     )
+
+    # The connector is deployed before the row is committed, so the reconcile
+    # loop can never see a row whose connector was not created yet.
+    kc = _make_kafka_client()
+    try:
+        await asyncio.to_thread(kc.create_connector, render_connector(row))
+    except HTTPError as exc:
+        raise KafkaConnectError(str(exc)) from exc
+
     session.add(row)
     await session.commit()
     await session.refresh(row)
@@ -283,7 +331,7 @@ async def get_data_source(
     session: AsyncSession,
     source_id: uuid.UUID,
 ) -> DataSourceResponse:
-    row = await _fetch_row(session, source_id)
+    row = await _fetch_row(session, source_id, allow_deleting=True)
     kafka_status = await _get_kafka_status(row.connector_name)
     return _to_response(row, kafka_status)
 
@@ -293,8 +341,14 @@ async def delete_data_source(
     http: httpx.AsyncClient,
     source_id: uuid.UUID,
 ) -> None:
-    row = await _fetch_row(session, source_id)
+    row = await _fetch_row(session, source_id, allow_deleting=True)
     owner_id = uuid.uuid5(ARTEMIS_NS, row.org_name)
+
+    # Commit the intent before touching Kafka Connect. If a later step fails
+    # the row stays DELETING: the reconcile loop skips it and a retried DELETE
+    # picks up where this one stopped.
+    row.desired_state = DesiredState.DELETING.value
+    await session.commit()
 
     # Hard-delete the namespace when no other active data source shares it.
     sibling_result = await session.execute(
@@ -361,6 +415,8 @@ async def pause_data_source(
         await asyncio.to_thread(kc.pause_connector, row.connector_name)
     except HTTPError as exc:
         raise KafkaConnectError(str(exc)) from exc
+    row.desired_state = DesiredState.PAUSED.value
+    await session.commit()
     kafka_status = await _get_kafka_status(row.connector_name)
     return _to_response(row, kafka_status)
 
@@ -375,6 +431,8 @@ async def resume_data_source(
         await asyncio.to_thread(kc.resume_connector, row.connector_name)
     except HTTPError as exc:
         raise KafkaConnectError(str(exc)) from exc
+    row.desired_state = DesiredState.RUNNING.value
+    await session.commit()
     kafka_status = await _get_kafka_status(row.connector_name)
     return _to_response(row, kafka_status)
 

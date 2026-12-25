@@ -711,7 +711,13 @@ kafka_connect_connector_instance(
         "http.url": "http://backend-enterprise-intake:9000/intake",
         "http.authorization.type": "none",
         "batching.enabled": "false",
-        "consumer.override.auto.offset.reset": "latest",
+        # earliest, unlike the RabbitMQ sink below: after a broker wipe the
+        # recreated data source connectors rescan their trees right away, and
+        # with latest anything produced before this sink's consumer is
+        # positioned is skipped, then never re-sent (Camel has marked it seen).
+        # Replays are safe here because intake dedups them; committed offsets
+        # still win whenever they exist.
+        "consumer.override.auto.offset.reset": "earliest",
         "key.converter": "org.apache.kafka.connect.storage.StringConverter",
         "key.converter.schemas.enable": "false",
         "value.converter": "org.apache.kafka.connect.json.JsonConverter",

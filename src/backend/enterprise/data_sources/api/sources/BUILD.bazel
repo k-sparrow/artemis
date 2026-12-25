@@ -49,6 +49,19 @@ py_library(
 )
 
 py_library(
+    name = "reconcile",
+    srcs = ["reconcile.py"],
+    deps = [
+        ":service",
+        "//src/backend/enterprise/data_sources/api:models",
+        "//src/lib/backend/logging:pkg",
+        requirement("fastapi"),
+        requirement("requests"),
+        requirement("sqlalchemy"),
+    ],
+)
+
+py_library(
     name = "templates",
     srcs = ["templates.py"],
 )
